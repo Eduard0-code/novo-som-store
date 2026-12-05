@@ -1,6 +1,6 @@
-import { del, get, list, put } from "@vercel/blob";
+import { BlobPreconditionFailedError, del, get, list, put } from "@vercel/blob";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { validateProduct } from "@/lib/catalog";
 
@@ -76,6 +76,53 @@ export async function POST(request) {
     return Response.json({ product: saved }, { status: 201 });
   } catch {
     return Response.json({ error: "Não foi possível salvar o produto. Tente novamente." }, { status: 503 });
+  }
+}
+
+export async function PUT(request) {
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return Response.json({ error: "Dados inválidos." }, { status: 400 });
+  }
+
+  if (!process.env.CATALOG_ADMIN_PASSWORD || (!configured() && !isLocalStorage())) {
+    return Response.json({ error: "O cadastro ainda não foi configurado pela loja." }, { status: 503 });
+  }
+  if (!authorized(input?.password)) return Response.json({ error: "Senha incorreta." }, { status: 401 });
+  if (typeof input?.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.id)) {
+    return Response.json({ error: "Produto inválido." }, { status: 400 });
+  }
+  const product = validateProduct(input.product);
+  if (!product) return Response.json({ error: "Confira os dados do produto e a URL HTTPS da imagem." }, { status: 400 });
+
+  try {
+    const saved = { ...product, id: input.id };
+    if (isLocalStorage()) {
+      let file;
+      try {
+        file = await open(path.join(localDirectory, `${input.id}.json`), "r+");
+      } catch (error) {
+        if (error.code === "ENOENT") return Response.json({ error: "Produto não encontrado." }, { status: 404 });
+        throw error;
+      }
+      try {
+        await file.writeFile(JSON.stringify(saved));
+        await file.truncate(Buffer.byteLength(JSON.stringify(saved)));
+      } finally {
+        await file.close();
+      }
+    } else {
+      const pathname = `${prefix}${input.id}.json`;
+      const existing = await get(pathname, { access: "private", useCache: false });
+      if (!existing) return Response.json({ error: "Produto não encontrado." }, { status: 404 });
+      await put(pathname, JSON.stringify(saved), { access: "private", contentType: "application/json", ifMatch: existing.blob.etag });
+    }
+    return Response.json({ product: saved });
+  } catch (error) {
+    if (error instanceof BlobPreconditionFailedError) return Response.json({ error: "O produto foi alterado. Atualize a página e tente novamente." }, { status: 409 });
+    return Response.json({ error: "Não foi possível atualizar o produto. Tente novamente." }, { status: 503 });
   }
 }
 
